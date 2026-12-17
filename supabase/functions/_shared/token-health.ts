@@ -86,7 +86,14 @@ export function buildTokenHealthMetadataPatch(
     }
 }
 
-/** Whether an account is due for a health check (default cadence ~daily). */
+// Every writer stamps token_checked_at with its own clock; allow that much skew.
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000
+
+/**
+ * Whether an account is due for a health check (default cadence ~daily).
+ * A check time further in the future than clock skew explains is never real
+ * (one was set by hand to park an account from the old sweep), so it is due.
+ */
 export function isTokenCheckDue(
     lastCheckedAtIso: string | null | undefined,
     now: Date = new Date(),
@@ -95,7 +102,9 @@ export function isTokenCheckDue(
     if (!lastCheckedAtIso) return true
     const lastChecked = new Date(lastCheckedAtIso)
     if (!Number.isFinite(lastChecked.getTime())) return true
-    return now.getTime() - lastChecked.getTime() >= minIntervalHours * 60 * 60 * 1000
+    const elapsedMs = now.getTime() - lastChecked.getTime()
+    if (elapsedMs < -MAX_CLOCK_SKEW_MS) return true
+    return elapsedMs >= minIntervalHours * 60 * 60 * 1000
 }
 
 // A token that just answered /me works. Its stored expiry only decides whether

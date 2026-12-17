@@ -106,6 +106,17 @@ describe("isTokenCheckDue", () => {
     it("is not due within the interval", () => {
         expect(isTokenCheckDue("2026-07-03T02:00:00Z", now)).toBe(false)
     })
+
+    it("is due when the last check is stamped in the future, so a parked account is rechecked", () => {
+        // The interim production guard parks an account by setting
+        // token_checked_at to 2027-02-01; the fixed sweep must not honour it.
+        expect(isTokenCheckDue("2027-02-01T00:00:00.000Z", now)).toBe(true)
+        expect(isTokenCheckDue("2026-07-03T12:10:00Z", now)).toBe(true)
+    })
+
+    it("tolerates a few minutes of clock skew between writers", () => {
+        expect(isTokenCheckDue("2026-07-03T12:03:00Z", now)).toBe(false)
+    })
 })
 
 describe("token-health-sweep source safety", () => {

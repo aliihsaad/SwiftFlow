@@ -79,7 +79,7 @@ serve(async (req) => {
     // Hourly jobs piggyback on the minute tick at fixed offsets. Retention
     // cleanup enforces RETENTION_CLEANUP_MODE (off by default), a ~daily
     // interval guard, and dry-run-by-default semantics. The token health
-    // sweep self-limits to one debug_token check per account per ~day.
+    // sweep self-limits to one token check per account per ~day.
     // The Instagram token refresh worker runs once per hour, on the tick whose
     // minute is 5. It claims only accounts inside the renewal window whose
     // backoff has elapsed, so hourly checks add no extra Meta calls.

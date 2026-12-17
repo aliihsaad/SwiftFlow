@@ -11,7 +11,12 @@ import {
   subscribeInstagramAutomationWebhooks,
 } from "@/lib/instagram-onboarding"
 import { sanitizeInstagramDiagnosticValue } from "@/lib/instagram-onboarding-diagnostics"
-import { buildMetaAccountMetadata, encryptMetaToken, type MetaAccountMetadata } from "@/lib/meta-account"
+import {
+  buildMetaAccountMetadata,
+  clearTokenRefreshLifecycle,
+  encryptMetaToken,
+  type MetaAccountMetadata,
+} from "@/lib/meta-account"
 import { getWorkspacePermissionErrorStatus, requireWorkspacePermission } from "@/lib/workspace-permissions"
 import { createAdminClient } from "@/utils/supabase/admin"
 import { createClient } from "@/utils/supabase/server"
@@ -203,7 +208,8 @@ export async function GET(request: NextRequest) {
 
     const now = new Date().toISOString()
     const metadata: MetaAccountMetadata = {
-      ...buildMetaAccountMetadata({
+      // A new token re-arms automatic renewal: drop the old token's lifecycle.
+      ...clearTokenRefreshLifecycle(buildMetaAccountMetadata({
         existingMetadata: existing?.metadata && typeof existing.metadata === "object"
           ? existing.metadata as MetaAccountMetadata
           : undefined,
@@ -212,7 +218,7 @@ export async function GET(request: NextRequest) {
         igUsername: profile.username,
         tokenStatus: "available",
         syncedAt: now,
-      }),
+      })),
       connection_method: "instagram_login",
       instagram_login_scoped_id: profile.id,
       instagram_oauth_user_id: shortLived.user_id ?? null,

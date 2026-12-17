@@ -1,28 +1,35 @@
-
 // @ts-nocheck - Deno runtime
 /**
  * Token Health Sweep (internal-only)
  *
  * Runs ~daily per account (invoked hourly by scheduler-tick; each account is
- * rechecked once its last check is >20h old). For every connected social
- * account it calls Meta's debug_token with the app token and records:
- *   - real token expiry (social_accounts.token_expires_at)
+ * rechecked once its last check is >20h old). For every connected Instagram
+ * account it probes the token with GET graph.instagram.com/me and records:
  *   - metadata.token_health: valid | expiring_soon | invalid
  *   - metadata.token_checked_at
- *   - re-synced granted scopes (so permission drift after the user edits
- *     Instagram permissions are picked up without a reconnect)
  *
- * Read-only towards Meta; never deletes accounts. Invalid tokens surface as
- * metadata so the UI can prompt a reconnect.
+ * Expiry is owned by the connect callback and the instagram-token-refresh
+ * worker, which store Meta's `expires_in`. This sweep never writes the
+ * token_expires_at column. Instagram Login tokens cannot be inspected with
+ * debug_token, and nulling a known expiry stops automatic renewal.
+ *
+ * Only a definitive token rejection (Graph error 190/102 or HTTP 401) marks a
+ * token invalid. Rate limits, provider errors and unrecognized responses leave
+ * the account untouched. Read-only towards Meta; never deletes accounts.
  */
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts"
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2"
 import { assertInternalInvoke } from "../_shared/internal-auth.ts"
 import { decryptMetaToken } from "../_shared/meta-account.ts"
-import { getMetaGraphApiBaseUrl } from "../_shared/meta-graph.ts"
+import { INSTAGRAM_GRAPH_API_BASE_URL, metaGraphFetch } from "../_shared/meta-graph.ts"
 import { redactSensitiveLogValue } from "../_shared/log-redaction.ts"
-import { isTokenCheckDue, resolveTokenHealth } from "../_shared/token-health.ts"
+import {
+  type InstagramTokenProbe,
+  buildTokenHealthMetadataPatch,
+  isTokenCheckDue,
+  resolveInstagramTokenCheck,
+} from "../_shared/token-health.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -38,11 +45,19 @@ function json(payload: unknown, status = 200): Response {
   })
 }
 
-function resolveAppCredentials() {
-  return {
-    connectionMethod: "instagram_login" as const,
-    appId: (Deno.env.get("INSTAGRAM_APP_ID") || "").trim(),
-    appSecret: (Deno.env.get("INSTAGRAM_APP_SECRET") || "").trim(),
+const PROBE_TIMEOUT_MS = 20_000
+
+async function probeInstagramToken(accessToken: string): Promise<InstagramTokenProbe> {
+  try {
+    const response = await metaGraphFetch(`${INSTAGRAM_GRAPH_API_BASE_URL}/me?fields=id`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    })
+    const body = await response.json().catch(() => null)
+    return { kind: "response", httpStatus: response.status, body }
+  } catch {
+    return { kind: "network_error" }
   }
 }
 
@@ -64,7 +79,7 @@ serve(async (req) => {
   try {
     const { data: accounts, error } = await supabase
       .from("social_accounts")
-      .select("id, workspace_id, platform, account_name, access_token, metadata")
+      .select("id, workspace_id, platform, account_name, access_token, token_expires_at, metadata")
       .eq("platform", "instagram")
       .limit(500)
 
@@ -75,7 +90,7 @@ serve(async (req) => {
       .filter((account) => isTokenCheckDue(account.metadata?.token_checked_at, now))
       .slice(0, MAX_ACCOUNTS_PER_RUN)
 
-    const results = { checked: 0, valid: 0, expiring_soon: 0, invalid: 0, errors: 0 }
+    const results = { checked: 0, valid: 0, expiring_soon: 0, invalid: 0, skipped: 0, errors: 0 }
 
     for (const account of due) {
       try {
@@ -85,46 +100,27 @@ serve(async (req) => {
           continue
         }
 
-        const { connectionMethod, appId, appSecret } = resolveAppCredentials()
-        if (!appId || !appSecret) {
-          results.errors++
-          console.warn("[TOKEN_HEALTH] Missing app credentials for account connection method", {
+        const check = resolveInstagramTokenCheck(
+          await probeInstagramToken(token),
+          account.token_expires_at,
+          now,
+        )
+        if (check.action === "skip") {
+          // Inconclusive: leave health, expiry and check time as they are so
+          // the account is simply retried on a later run.
+          results.skipped++
+          console.warn("[TOKEN_HEALTH] Inconclusive token check; account left unchanged", {
             account_id: account.id,
             workspace_id: account.workspace_id,
-            connection_method: connectionMethod,
+            reason: check.reason,
           })
           continue
         }
-        const graphApiBaseUrl = getMetaGraphApiBaseUrl(connectionMethod)
-        const response = await fetch(
-          `${graphApiBaseUrl}/debug_token?input_token=${encodeURIComponent(token)}&access_token=${appId}|${appSecret}`,
-        )
 
-        // Treat only definitive responses as authoritative: a transient error
-        // must not flag a working token as invalid.
-        if (!response.ok && response.status !== 400) {
-          results.errors++
-          continue
-        }
-
-        const payload = await response.json().catch(() => null)
-        const health = resolveTokenHealth(payload?.data, now)
-
-        const metadataPatch: Record<string, unknown> = {
-          ...(account.metadata || {}),
-          token_health: health.status,
-          token_checked_at: now.toISOString(),
-        }
-        // Re-sync permissions only when debug_token actually returned scopes.
-        if (health.scopes.length > 0) {
-          metadataPatch.granted_scopes = health.scopes
-          metadataPatch.granted_granular_scopes = health.granularScopes
-          metadataPatch.last_scope_sync_at = now.toISOString()
-        }
-
+        // Metadata only. token_expires_at is deliberately not written here.
         const { error: updateError } = await supabase
           .from("social_accounts")
-          .update({ token_expires_at: health.expiresAt, metadata: metadataPatch })
+          .update({ metadata: buildTokenHealthMetadataPatch(account.metadata, check.status, now) })
           .eq("id", account.id)
 
         if (updateError) {
@@ -133,14 +129,14 @@ serve(async (req) => {
         }
 
         results.checked++
-        results[health.status]++
-        if (health.status !== "valid") {
+        results[check.status]++
+        if (check.status !== "valid") {
           console.warn("[TOKEN_HEALTH] Account needs attention", {
             account_id: account.id,
             workspace_id: account.workspace_id,
             platform: account.platform,
-            status: health.status,
-            expires_at: health.expiresAt,
+            status: check.status,
+            expires_at: account.token_expires_at,
           })
         }
       } catch (accountError) {

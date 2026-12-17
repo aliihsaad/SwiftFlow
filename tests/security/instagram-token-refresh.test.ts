@@ -21,7 +21,11 @@ import {
   summaryKeyForOutcome,
 } from "../../supabase/functions/_shared/instagram-token-refresh-state.ts"
 import { refreshLongLivedInstagramToken } from "@/lib/instagram-onboarding"
-import { sanitizeMetaAccountMetadataForClient, type MetaAccountMetadata } from "@/lib/meta-account"
+import {
+  clearTokenRefreshLifecycle,
+  sanitizeMetaAccountMetadataForClient,
+  type MetaAccountMetadata,
+} from "@/lib/meta-account"
 import {
   deriveRenewalNotice,
   type ConnectedSocialAccount,
@@ -130,6 +134,44 @@ describe("Instagram token refresh candidate selection", () => {
       metadata: { token_refresh_next_at: future(2) },
     }
     expect(isInstagramTokenRefreshDue(account, NOW)).toBe(false)
+  })
+
+  it("still renews a token the health sweep marked invalid, so a false alarm cannot stop renewal", () => {
+    // Regression: the sweep's debug_token call marked a working @alidevlab
+    // token invalid, and the claim then skipped it until it expired.
+    const account = {
+      id: ACCOUNT_ID,
+      workspace_id: "workspace-1",
+      platform: "instagram",
+      access_token: TOKEN,
+      token_expires_at: future(10),
+      metadata: { token_health: "invalid" },
+    }
+    expect(isInstagramTokenRefreshDue(account, NOW)).toBe(true)
+  })
+
+  it("renews a token whose expiry is unknown instead of skipping it forever", () => {
+    const account = {
+      id: ACCOUNT_ID,
+      workspace_id: "workspace-1",
+      platform: "instagram",
+      access_token: TOKEN,
+      token_expires_at: null,
+      metadata: { token_health: "invalid" },
+    }
+    expect(isInstagramTokenRefreshDue(account, NOW)).toBe(true)
+  })
+
+  it("does not retry an unknown-expiry token while its backoff or reconnect flag is set", () => {
+    const base = {
+      id: ACCOUNT_ID,
+      workspace_id: "workspace-1",
+      platform: "instagram",
+      access_token: TOKEN,
+      token_expires_at: null,
+    }
+    expect(isInstagramTokenRefreshDue({ ...base, metadata: { token_refresh_next_at: future(1) } }, NOW)).toBe(false)
+    expect(isInstagramTokenRefreshDue({ ...base, metadata: { reconnect_required: true } }, NOW)).toBe(false)
   })
 })
 
@@ -638,6 +680,42 @@ describe("Client-facing refresh metadata sanitizer", () => {
   })
 })
 
+describe("Reconnect re-arms automatic renewal", () => {
+  it("drops the previous token's refresh lifecycle state but keeps history and profile data", () => {
+    const cleared = clearTokenRefreshLifecycle({
+      ig_username: "alidevlab",
+      token_refreshed_at: "2026-06-01T10:00:00.000Z",
+      reconnect_required: true,
+      reconnect_reason: "token_expired_or_revoked",
+      token_refresh_last_status: "reconnect_required",
+      token_refresh_next_at: future(1),
+      token_refresh_attempt_count: 4,
+      token_refresh_last_error_code: "rate_limited",
+      token_refresh_last_error_at: past(1),
+      token_refresh_alert_sent_at: past(1),
+      token_refresh_alert_reason: "token_expired_or_revoked",
+    })
+
+    expect(cleared).toEqual({
+      ig_username: "alidevlab",
+      token_refreshed_at: "2026-06-01T10:00:00.000Z",
+    })
+    expect(isInstagramTokenRefreshDue({
+      id: ACCOUNT_ID,
+      workspace_id: "workspace-1",
+      platform: "instagram",
+      access_token: TOKEN,
+      token_expires_at: future(10),
+      metadata: cleared,
+    }, NOW)).toBe(true)
+  })
+
+  it("is applied by the Instagram connect callback before the new token is saved", () => {
+    const callback = readFileSync(resolve(process.cwd(), "app/api/auth/instagram/callback/route.ts"), "utf8")
+    expect(callback).toMatch(/clearTokenRefreshLifecycle\(\s*buildMetaAccountMetadata\(/)
+  })
+})
+
 describe("Instagram token refresh migration safety", () => {
   it("uses FOR UPDATE SKIP LOCKED for atomic claim", () => {
     const migration = readFileSync(
@@ -647,6 +725,20 @@ describe("Instagram token refresh migration safety", () => {
     expect(migration).toContain("for update skip locked")
     expect(migration).toContain("refresh_claim_token")
     expect(migration).toContain("claim_due_instagram_token_refreshes")
+  })
+
+  it("claims unknown-expiry and sweep-flagged tokens; only reconnect_required stops renewal", () => {
+    const migration = readFileSync(
+      resolve(process.cwd(), "supabase/migrations/20261217120000_renew_instagram_tokens_regardless_of_sweep_health.sql"),
+      "utf8",
+    ).replace(/--.*$/gm, "")
+    expect(migration).toContain("create or replace function public.claim_due_instagram_token_refreshes")
+    expect(migration).toContain("for update skip locked")
+    expect(migration).toMatch(/sa\.token_expires_at is null\s+or \(/)
+    expect(migration).toContain("reconnect_required")
+    expect(migration).toContain("token_refresh_next_at")
+    expect(migration).not.toContain("token_health")
+    expect(migration).toContain("grant execute on function public.claim_due_instagram_token_refreshes(uuid, integer, integer, integer)")
   })
 })
 

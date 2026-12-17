@@ -88,15 +88,20 @@ export function isInstagramTokenRefreshDue(
   if (account.platform !== "instagram") return false
   if (!account.access_token) return false
   const metadata = account.metadata || {}
+  // Only the worker's own verdict stops renewal: reconnect_required is set when
+  // Meta permanently rejects a refresh, and that path also alerts. metadata.
+  // token_health is advisory (the health sweep or a manual verify sets it), so
+  // it must not silently stop renewal of a token that may still work.
   if (metadata.reconnect_required === true) return false
-  if (metadata.token_health === "invalid") return false
   if (account.refresh_claim_token && !isLeaseStale(account.refresh_claimed_at, now, 30)) return false
 
   const nextRetry = parseIso(metadata.token_refresh_next_at as string | undefined)
   if (nextRetry && nextRetry > now) return false
 
+  // Unknown expiry: renew now rather than never. A successful refresh records
+  // the real expiry; a dead token ends in reconnect_required plus an alert.
   const expiresAt = parseIso(account.token_expires_at)
-  if (!expiresAt) return false
+  if (!expiresAt) return true
   if (expiresAt <= now) return false
 
   const windowStart = new Date(expiresAt.getTime() - config.renewalWindowDays * 24 * 60 * 60 * 1000)

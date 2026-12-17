@@ -106,6 +106,31 @@ function getMetaCapabilities(
     : metadata.capabilities || null
 }
 
+/**
+ * Refresh-lifecycle keys that describe the previous token. A reconnect issues a
+ * new token, so none of them may survive it: a leftover reconnect_required or
+ * retry backoff keeps the refresh worker from ever claiming the new token, and
+ * a leftover alert stamp would mute its first alert. token_refreshed_at is
+ * history and stays.
+ */
+const TOKEN_REFRESH_LIFECYCLE_KEYS = [
+  "reconnect_required",
+  "reconnect_reason",
+  "token_refresh_last_status",
+  "token_refresh_next_at",
+  "token_refresh_attempt_count",
+  "token_refresh_last_error_code",
+  "token_refresh_last_error_at",
+  "token_refresh_alert_sent_at",
+  "token_refresh_alert_reason",
+] as const
+
+export function clearTokenRefreshLifecycle(metadata: MetaAccountMetadata): MetaAccountMetadata {
+  const next: MetaAccountMetadata = { ...metadata }
+  for (const key of TOKEN_REFRESH_LIFECYCLE_KEYS) delete next[key]
+  return next
+}
+
 export function buildMetaAccountMetadata(input: {
   existingMetadata?: MetaAccountMetadata | null
   grantedScopes?: unknown

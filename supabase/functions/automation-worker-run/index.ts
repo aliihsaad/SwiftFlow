@@ -225,6 +225,39 @@ serve(async (req) => {
       });
     }
 
+    // Outage replays only: the person may have been served another way since this run was queued.
+    if (typeof triggerContext.replay_of === 'string') {
+      const { data: alreadyDelivered, error: replayCheckError } = await supabase.rpc('outage_replay_already_delivered', {
+        p_workspace_id: workspaceId,
+        p_replay_run_id: effectiveRunId,
+      });
+      if (replayCheckError) {
+        throw new Error('Replay delivery check failed');
+      }
+      if (alreadyDelivered === true) {
+        await supabase
+          .from('automation_runs')
+          .update({
+            status: 'skipped',
+            error_message: 'already_delivered',
+            finished_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', effectiveRunId)
+          .eq('workspace_id', workspaceId);
+
+        return new Response(JSON.stringify({
+          success: true,
+          run_id: effectiveRunId,
+          status: 'skipped',
+          reason: 'already_delivered',
+        }), {
+          status: 200,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
     const account = automation.social_accounts ? await decryptMetaAccountRow(automation.social_accounts) : null;
     if (!account?.access_token) {
       throw new Error('Missing social account access token for automation');

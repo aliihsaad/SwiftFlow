@@ -1,4 +1,5 @@
 import { redirect } from "next/navigation"
+import { OutageRecoveryBanner } from "@/components/automation/outage-recovery-banner"
 import { DashboardHeader } from "@/components/layout/dashboard-header"
 import { Sidebar } from "@/components/layout/sidebar"
 import { WorkspaceRoleProvider } from "@/components/workspace/workspace-role-provider"
@@ -57,6 +58,8 @@ export default async function DashboardLayout({
                         userInitial={userInitial}
                         userEmail={user.email ?? ""}
                     />
+
+                    <OutageRecoveryBanner />
 
                     <main className="sf-main">{children}</main>
                 </div>

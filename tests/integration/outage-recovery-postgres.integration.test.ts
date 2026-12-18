@@ -251,6 +251,16 @@ describe('outage recovery preview', () => {
     expect(decisionOf(handled, older.runId)).toBe('older_comment')
   })
 
+  it('a newer replay comment hides an older manual_partial comment', async () => {
+    const commenterId = `commenter-${randomUUID()}`
+    // The older run posted its public reply, but no DM went out.
+    const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50), completedNodeTypes: ['action_reply_comment'] })
+    const newer = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(30) })
+    const rows = (await preview()).filter(row => row.subject_id === commenterId)
+    expect(rows.filter(row => row.decision !== 'older_comment')).toEqual([expect.objectContaining({ run_id: newer.runId, decision: 'replay' })])
+    expect(decisionOf(rows, older.runId)).toBe('older_comment')
+  })
+
   it('reports too_late after 6 days 22 hours and drops runs older than 7 days', async () => {
     const late = await seedFailedCommentRun({ createdAt: hoursAgo(6 * 24 + 23) })
     const expired = await seedFailedCommentRun({ createdAt: hoursAgo(7 * 24 + 1) })

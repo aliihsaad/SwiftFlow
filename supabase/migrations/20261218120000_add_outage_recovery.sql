@@ -140,24 +140,24 @@ base as (
   from checks k
 ),
 decided as (
-  -- A replay row is resent only if nothing newer from the same person on the
-  -- same automation takes part in this ranking. Taking part: replay rows,
-  -- manual_* rows (decided or not), and rows that were already replayed or
-  -- decided. The last keep their place even after their own replay moves them
-  -- off 'replay' (the replay claims the delivery, then completes). So an older
-  -- comment never moves up, and a person whose newest comment is manual is
-  -- listed once, to message by hand.
+  -- A person appears at most once per automation: of the ranked rows, only the
+  -- newest keeps its decision and every older one becomes 'older_comment'.
+  -- Ranked: replay rows, manual_* rows (decided or not), and rows that were
+  -- already replayed or decided. The last keep their place even after their
+  -- own replay moves them off 'replay' (the replay claims the delivery, then
+  -- completes), so an older comment never moves up behind them.
   select b.*,
     case
-      when b.base_decision = 'replay'
-       and row_number() over (partition by b.automation_id, b.subject_id,
-                                (b.base_decision = 'replay' or starts_with(b.base_decision, 'manual_')
-                                 or b.already_replayed or b.stored_decision is not null)
+      when b.ranked
+       and row_number() over (partition by b.automation_id, b.subject_id, b.ranked
                               order by b.created_at desc, b.id desc) > 1
         then 'older_comment'
       else b.base_decision
     end as decision
-  from base b
+  from (select base.*,
+               (base.base_decision = 'replay' or starts_with(base.base_decision, 'manual_')
+                or base.already_replayed or base.stored_decision is not null) as ranked
+        from base) b
 )
 -- Only after ranking: drop replayed originals and decided rows, except a
 -- dismissed manual_* row, which stays listed as acknowledged.

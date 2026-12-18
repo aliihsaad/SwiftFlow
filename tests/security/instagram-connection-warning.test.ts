@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import {
   CONNECTION_ALERT_DEDUPE_HOURS,
+  collectConnectionWarnings,
   deriveConnectionWarning,
   shouldSendConnectionAlert,
 } from "@/supabase/functions/_shared/instagram-connection-warning"
@@ -12,6 +13,22 @@ const DAY = 24 * HOUR
 const farFuture = new Date(now.getTime() + 40 * DAY).toISOString()
 
 describe("instagram connection warning", () => {
+  it("collectConnectionWarnings returns one warning per unhealthy account and skips healthy ones", () => {
+    const result = collectConnectionWarnings(
+      [
+        { account_name: "healthy", token_expires_at: farFuture, metadata: { token_health: "valid" } },
+        { account_name: "unknown", token_expires_at: null, metadata: null },
+        { account_name: "dead", token_expires_at: farFuture, metadata: { reconnect_required: true } },
+      ],
+      now,
+    )
+    expect(result.map((w) => w.reason)).toEqual(["expiry_unknown", "reconnect_required"])
+    expect(result).toEqual([
+      { accountName: "unknown", reason: "expiry_unknown", expiresAt: null },
+      { accountName: "dead", reason: "reconnect_required", expiresAt: farFuture },
+    ])
+  })
+
   it("warns reconnect_required on the worker verdict or an invalid token", () => {
     for (const metadata of [
       { reconnect_required: true },

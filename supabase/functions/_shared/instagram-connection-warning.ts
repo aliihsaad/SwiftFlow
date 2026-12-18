@@ -40,3 +40,31 @@ export function shouldSendConnectionAlert(
   if (!Number.isFinite(lastMs)) return true
   return now.getTime() - lastMs >= CONNECTION_ALERT_DEDUPE_HOURS * 60 * 60 * 1000
 }
+
+export type CollectedConnectionWarning = {
+  accountName: string | null
+  reason: ConnectionWarningReason
+  expiresAt: string | null
+}
+
+/** One warning per unhealthy account, in input order. Healthy accounts are skipped. */
+export function collectConnectionWarnings(
+  accounts: Array<{
+    account_name: string | null
+    token_expires_at: string | null
+    metadata: Record<string, unknown> | null
+  }>,
+  now: Date,
+): CollectedConnectionWarning[] {
+  const warnings: CollectedConnectionWarning[] = []
+  for (const account of accounts) {
+    const reason = deriveConnectionWarning(account, now)
+    if (!reason) continue
+    warnings.push({
+      accountName: account.account_name,
+      reason,
+      expiresAt: account.token_expires_at,
+    })
+  }
+  return warnings
+}

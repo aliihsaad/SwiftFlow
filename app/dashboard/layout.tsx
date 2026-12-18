@@ -1,11 +1,14 @@
 import { redirect } from "next/navigation"
 import { OutageRecoveryBanner } from "@/components/automation/outage-recovery-banner"
+import { InstagramConnectionBanner } from "@/components/layout/instagram-connection-banner"
 import { DashboardHeader } from "@/components/layout/dashboard-header"
 import { Sidebar } from "@/components/layout/sidebar"
 import { WorkspaceRoleProvider } from "@/components/workspace/workspace-role-provider"
 import { isReviewPhase1Release } from "@/lib/release-channel"
+import { hasWorkspacePermissionByRole } from "@/lib/workspace-rbac"
 import { getActiveWorkspace } from "@/lib/workspace-utils"
 import type { Workspace, WorkspaceRole } from "@/types/workspace"
+import { collectConnectionWarnings } from "@/supabase/functions/_shared/instagram-connection-warning"
 import { createClient } from "@/utils/supabase/server"
 
 export default async function DashboardLayout({
@@ -36,6 +39,18 @@ export default async function DashboardLayout({
               | WorkspaceRole
               | undefined) ?? null)
         : null
+    let connectionWarnings: ReturnType<typeof collectConnectionWarnings> = []
+    if (activeWorkspace && hasWorkspacePermissionByRole(activeWorkspaceRole, "integrations:write")) {
+        const { data: accounts } = await supabase
+            .from("social_accounts")
+            .select("account_name, token_expires_at, metadata")
+            .eq("workspace_id", activeWorkspace.id)
+            .eq("platform", "instagram")
+        connectionWarnings = collectConnectionWarnings(
+            (accounts ?? []) as Parameters<typeof collectConnectionWarnings>[0],
+            new Date(),
+        )
+    }
     const reviewPhase1Release = isReviewPhase1Release()
     const userInitial = user.email?.charAt(0).toUpperCase() || "U"
 
@@ -59,6 +74,7 @@ export default async function DashboardLayout({
                         userEmail={user.email ?? ""}
                     />
 
+                    <InstagramConnectionBanner warnings={connectionWarnings} />
                     <OutageRecoveryBanner />
 
                     <main className="sf-main">{children}</main>

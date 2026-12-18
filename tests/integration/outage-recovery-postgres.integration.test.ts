@@ -118,6 +118,18 @@ describe('outage recovery preview', () => {
     }
   })
 
+  it('a malformed token_issued_at gives no rows instead of an error', async () => {
+    const run = await seedFailedCommentRun()
+    expect(decisionOf(await preview(), run.runId)).toBe('replay')
+    const { rows: [{ issued }] } = await db.query("select metadata->'token_issued_at' as issued from social_accounts where id=$1", [account])
+    await db.query(`update social_accounts set metadata=metadata||'{"token_issued_at":"not a date"}' where id=$1`, [account])
+    try {
+      expect(await preview()).toEqual([])
+    } finally {
+      await db.query("update social_accounts set metadata=jsonb_set(metadata,'{token_issued_at}',$2::jsonb) where id=$1", [account, JSON.stringify(issued)])
+    }
+  })
+
   it('ignores failures that were not connection errors', async () => {
     const run = await seedFailedCommentRun({ errorMessage: 'AI provider timeout' })
     expect(decisionOf(await preview(), run.runId)).toBeUndefined()
@@ -169,6 +181,35 @@ describe('outage recovery preview', () => {
     const rows = await preview()
     expect(decisionOf(rows, newer.runId)).toBe('replay')
     expect(decisionOf(rows, older.runId)).toBe('older_comment')
+  })
+
+  it('an older comment never moves up after the newest one is queued or replayed', async () => {
+    const commenterId = `commenter-${randomUUID()}`
+    const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50) })
+    const newest = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(30) })
+    await db.query(`insert into automation_runs(workspace_id,automation_id,status,trigger_type,trigger_context)
+      select workspace_id,automation_id,'queued',trigger_type,trigger_context||jsonb_build_object('replay_of',id::text)
+      from automation_runs where id=$1`, [newest.runId])
+    const queued = await preview()
+    expect(queued.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(decisionOf(queued, older.runId)).toBe('older_comment')
+    expect(rowsFor(queued, newest.runId)).toEqual([])
+    // The replay claims the comment's delivery, which moves the original off 'replay'.
+    await db.query("update instagram_private_reply_deliveries set status='sent' where comment_id=$1", [newest.commentId])
+    const replayed = await preview()
+    expect(replayed.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(decisionOf(replayed, older.runId)).toBe('older_comment')
+  })
+
+  it('an older comment never moves up after the newest one is excluded', async () => {
+    const commenterId = `commenter-${randomUUID()}`
+    const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50) })
+    const newest = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(30) })
+    await decide(newest.runId, 'excluded')
+    const rows = await preview()
+    expect(rows.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(decisionOf(rows, older.runId)).toBe('older_comment')
+    expect(rowsFor(rows, newest.runId)).toEqual([])
   })
 
   it('reports too_late after 6 days 22 hours and drops runs older than 7 days', async () => {

@@ -78,13 +78,15 @@ with candidates as (
   where r.workspace_id = p_workspace_id
     and r.status = 'failed'
     and r.created_at > now() - interval '7 days'
+    -- Metadata is read without casts that could raise: an unreadable
+    -- token_issued_at means the account is not healthy, so it gives no rows.
     and s.metadata->>'token_health' = 'valid'
-    and coalesce((s.metadata->>'reconnect_required')::boolean, false) = false
-    and r.created_at < (s.metadata->>'token_issued_at')::timestamptz
-    -- Replay runs are never candidates, and originals already replayed drop out.
+    and (s.metadata->>'reconnect_required') is distinct from 'true'
+    and r.created_at < case when s.metadata->>'token_issued_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
+                            then (s.metadata->>'token_issued_at')::timestamptz end
+    -- Replay runs are never candidates. Originals that were already replayed
+    -- stay in until after the ranking below, then drop out.
     and not (r.trigger_context ? 'replay_of')
-    and not exists (select 1 from public.automation_runs x
-                    where x.workspace_id = r.workspace_id and x.trigger_context->>'replay_of' = r.id::text)
     and (
       (r.trigger_type = 'trigger_new_comment' and exists (
         select 1 from public.automation_node_runs n
@@ -111,7 +113,12 @@ checks as (
                                       'action_reply_comment', 'action_private_reply', 'action_send_dm')) as other_action_completed,
     (select d.status from public.instagram_private_reply_deliveries d
       where d.workspace_id = c.workspace_id and d.social_account_id = c.social_account_id
-        and d.comment_id = c.comment_id) as delivery_status
+        and d.comment_id = c.comment_id) as delivery_status,
+    -- Uncorrelated so it is hashed once; "is not null" keeps the result true or false.
+    c.id::text in (select x.trigger_context->>'replay_of' from public.automation_runs x
+                   where x.workspace_id = p_workspace_id and x.trigger_context->>'replay_of' is not null) as already_replayed,
+    (select o.decision from public.automation_outage_recovery_decisions o
+      where o.workspace_id = c.workspace_id and o.run_id = c.id) as stored_decision
   from candidates c
 ),
 base as (
@@ -131,23 +138,31 @@ base as (
   from checks k
 ),
 decided as (
-  -- Only the newest replay per person per automation is resent.
+  -- Only the newest replay per person per automation is resent. A non-manual
+  -- row that was already replayed or decided keeps its place in this ranking
+  -- even after its own replay moves it off 'replay' (the replay claims the
+  -- delivery, then completes), so an older comment never moves up behind it.
   select b.*,
     case
       when b.base_decision = 'replay'
-       and row_number() over (partition by b.automation_id, b.subject_id, (b.base_decision = 'replay')
+       and row_number() over (partition by b.automation_id, b.subject_id,
+                                (b.base_decision = 'replay'
+                                 or (not starts_with(b.base_decision, 'manual_')
+                                     and (b.already_replayed or b.stored_decision is not null)))
                               order by b.created_at desc, b.id desc) > 1
         then 'older_comment'
       else b.base_decision
     end as decision
   from base b
 )
+-- Only after ranking: drop replayed originals and decided rows, except a
+-- dismissed manual_* row, which stays listed as acknowledged.
 select d.id, d.automation_id, d.automation_name, d.trigger_type, d.username, d.subject_id, d.comment_id,
-       d.created_at, d.decision, coalesce(o.decision = 'dismissed', false)
+       d.created_at, d.decision, coalesce(d.stored_decision = 'dismissed', false)
 from decided d
-left join public.automation_outage_recovery_decisions o on o.workspace_id = d.workspace_id and o.run_id = d.id
-where o.run_id is null
-   or (o.decision = 'dismissed' and starts_with(d.decision, 'manual_'))
+where not d.already_replayed
+  and (d.stored_decision is null
+       or (d.stored_decision = 'dismissed' and starts_with(d.decision, 'manual_')))
 order by d.created_at desc, d.id;
 $$;
 

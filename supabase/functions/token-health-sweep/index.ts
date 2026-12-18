@@ -24,6 +24,11 @@ import { assertInternalInvoke } from "../_shared/internal-auth.ts"
 import { decryptMetaToken } from "../_shared/meta-account.ts"
 import { INSTAGRAM_GRAPH_API_BASE_URL, metaGraphFetch } from "../_shared/meta-graph.ts"
 import { redactSensitiveLogValue } from "../_shared/log-redaction.ts"
+import { sendConnectionAlertEmail } from "../_shared/instagram-connection-alert.ts"
+import {
+  deriveConnectionWarning,
+  shouldSendConnectionAlert,
+} from "../_shared/instagram-connection-warning.ts"
 import {
   type InstagramTokenProbe,
   buildTokenHealthMetadataPatch,
@@ -90,7 +95,7 @@ serve(async (req) => {
       .filter((account) => isTokenCheckDue(account.metadata?.token_checked_at, now))
       .slice(0, MAX_ACCOUNTS_PER_RUN)
 
-    const results = { checked: 0, valid: 0, expiring_soon: 0, invalid: 0, skipped: 0, errors: 0 }
+    const results = { checked: 0, valid: 0, expiring_soon: 0, invalid: 0, skipped: 0, errors: 0, alerts_sent: 0 }
 
     for (const account of due) {
       try {
@@ -118,9 +123,23 @@ serve(async (req) => {
         }
 
         // Metadata only. token_expires_at is deliberately not written here.
+        const metadataPatch = buildTokenHealthMetadataPatch(account.metadata, check.status, now)
+
+        // Email owners before the write so the dedupe stamp lands in the same
+        // update. sendConnectionAlertEmail never throws.
+        const warning = deriveConnectionWarning(
+          { ...account, metadata: metadataPatch },
+          now,
+        )
+        if (warning && shouldSendConnectionAlert(metadataPatch, now)) {
+          if (await sendConnectionAlertEmail(supabase, account, warning, metadataPatch)) {
+            results.alerts_sent++
+          }
+        }
+
         const { error: updateError } = await supabase
           .from("social_accounts")
-          .update({ metadata: buildTokenHealthMetadataPatch(account.metadata, check.status, now) })
+          .update({ metadata: metadataPatch })
           .eq("id", account.id)
 
         if (updateError) {

@@ -31,6 +31,8 @@ import {
 } from "../_shared/instagram-token-refresh-state.ts"
 import { callTelegramBotApi, loadTelegramWorkspaceConnection } from "../_shared/automation-telegram.ts"
 import { redactSensitiveLogValue } from "../_shared/log-redaction.ts"
+import { sendConnectionAlertEmail } from "../_shared/instagram-connection-alert.ts"
+import { shouldSendConnectionAlert } from "../_shared/instagram-connection-warning.ts"
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -217,6 +219,21 @@ async function processAccount(
           metadataPatch,
         )
       }
+    }
+
+    // Owner email: separate from the Telegram stamp, with its own 24h dedupe.
+    if (outcome === "reconnect_required" && shouldSendConnectionAlert(existingMetadata, now)) {
+      await sendConnectionAlertEmail(
+        supabase,
+        {
+          id: accountId,
+          workspace_id: workspaceId,
+          account_name: accountName,
+          token_expires_at: account.token_expires_at as string | null | undefined,
+        },
+        "reconnect_required",
+        metadataPatch,
+      )
     }
 
     const updatePayload: Record<string, unknown> = {

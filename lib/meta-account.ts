@@ -123,6 +123,8 @@ const TOKEN_REFRESH_LIFECYCLE_KEYS = [
   "token_refresh_last_error_at",
   "token_refresh_alert_sent_at",
   "token_refresh_alert_reason",
+  "token_alert_last_sent_at",
+  "token_alert_reason",
 ] as const
 
 export function clearTokenRefreshLifecycle(metadata: MetaAccountMetadata): MetaAccountMetadata {

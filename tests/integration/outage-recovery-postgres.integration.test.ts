@@ -320,10 +320,175 @@ describe('outage recovery preview', () => {
   })
 
   it('keeps the recovery functions service-only', async () => {
-    for (const fn of ['preview_outage_recovery(uuid)', 'is_instagram_connection_failure(text,jsonb)', 'outage_recovery_person_served(uuid,uuid,text,uuid)']) {
+    for (const fn of ['preview_outage_recovery(uuid)', 'is_instagram_connection_failure(text,jsonb)', 'outage_recovery_person_served(uuid,uuid,text,uuid)',
+      'queue_outage_recovery(uuid,uuid[],uuid[],uuid)', 'dismiss_outage_recovery(uuid,uuid[],uuid)',
+      'mark_outage_recovery_handled(uuid,uuid[],uuid)', 'outage_replay_already_delivered(uuid,uuid)']) {
       const { rows: [privileges] } = await db.query(`select has_function_privilege('authenticated',$1::text,'execute') as authenticated,
         has_function_privilege('anon',$1::text,'execute') as anon, has_function_privilege('service_role',$1::text,'execute') as service_role`, [fn])
       expect({ fn, ...privileges }).toEqual({ fn, authenticated: false, anon: false, service_role: true })
     }
+  })
+})
+
+type QueueResult = { run_id: string; outcome: string; replay_run_id: string | null }
+
+const user = randomUUID()
+
+async function createWorkspace() {
+  const scope = { workspace: randomUUID(), account: randomUUID(), automation: randomUUID() }
+  await db.query('insert into workspaces(id) values($1)', [scope.workspace])
+  await insertHealthyAccount(scope.account, scope.workspace)
+  await insertAutomation(scope.automation, scope.workspace, scope.account)
+  return scope
+}
+async function queue(sendRunIds: string[], excludedRunIds: string[] = []): Promise<QueueResult[]> {
+  return (await db.query('select * from queue_outage_recovery($1,$2,$3,$4)', [workspace, sendRunIds, excludedRunIds, user])).rows
+}
+const outcomes = (results: QueueResult[]) => Object.fromEntries(results.map(result => [result.run_id, result.outcome]))
+async function dismiss(runIds: string[], workspaceId = workspace): Promise<number> {
+  return (await db.query('select dismiss_outage_recovery($1,$2,$3) as recorded', [workspaceId, runIds, user])).rows[0].recorded
+}
+async function markHandled(runIds: string[]): Promise<number> {
+  return (await db.query('select mark_outage_recovery_handled($1,$2,$3) as recorded', [workspace, runIds, user])).rows[0].recorded
+}
+async function alreadyDelivered(replayRunId: string | null, workspaceId = workspace): Promise<boolean> {
+  return (await db.query('select outage_replay_already_delivered($1,$2) as delivered', [workspaceId, replayRunId])).rows[0].delivered
+}
+async function replayCounts(originalRunIds: string[]): Promise<Record<string, number>> {
+  const { rows } = await db.query(`select trigger_context->>'replay_of' as original, count(*)::int as count from automation_runs
+    where trigger_context->>'replay_of' = any($1::text[]) group by 1`, [originalRunIds])
+  return Object.fromEntries(rows.map(row => [row.original, row.count]))
+}
+async function storedDecisions(runIds: string[]): Promise<Record<string, string>> {
+  const { rows } = await db.query('select run_id, decision from automation_outage_recovery_decisions where run_id = any($1::uuid[])', [runIds])
+  return Object.fromEntries(rows.map(row => [row.run_id, row.decision]))
+}
+
+describe('outage recovery actions', () => {
+  it('queues one run per still-eligible id with replay context', async () => {
+    const runs = [await seedFailedCommentRun(), await seedFailedCommentRun()]
+    const eventIds = Object.fromEntries(runs.map(run => [run.runId, randomUUID()]))
+    for (const run of runs) await db.query('update automation_runs set event_id=$1 where id=$2', [eventIds[run.runId], run.runId])
+    const results = await queue(runs.map(run => run.runId))
+    expect(outcomes(results)).toEqual(Object.fromEntries(runs.map(run => [run.runId, 'queued'])))
+    for (const run of runs) {
+      const replayRunId = results.find(result => result.run_id === run.runId)?.replay_run_id
+      const { rows } = await db.query('select status, trigger_type, event_id, trigger_context from automation_runs where id=$1 and workspace_id=$2 and automation_id=$3',
+        [replayRunId, workspace, automation])
+      expect(rows).toEqual([{
+        status: 'queued', trigger_type: 'trigger_new_comment', event_id: eventIds[run.runId],
+        trigger_context: {
+          comment_id: run.commentId, commenter_id: run.commenterId, commenter_username: run.username,
+          replay_of: run.runId, replay_reason: 'connection_outage', replay_requested_by: user,
+        },
+      }])
+    }
+    expect(await replayCounts(runs.map(run => run.runId))).toEqual(Object.fromEntries(runs.map(run => [run.runId, 1])))
+    const rows = await preview()
+    for (const run of runs) expect(rowsFor(rows, run.runId)).toEqual([])
+  })
+
+  it('never queues ids that are not replay rows right now', async () => {
+    const manual = await seedFailedCommentRun({ completedNodeTypes: ['action_reply_comment'] })
+    const other = await createWorkspace()
+    const foreign = await seedFailedCommentRun({ automationId: other.automation })
+    const turnedLate = await seedFailedCommentRun()
+    const unknown = randomUUID()
+    const before = await preview()
+    expect(decisionOf(before, manual.runId)).toBe('manual_partial')
+    expect(decisionOf(before, turnedLate.runId)).toBe('replay')
+    expect(decisionOf(await preview(other.workspace), foreign.runId)).toBe('replay')
+    // The preview was shown, then the comment aged past the resend limit.
+    await db.query("update automation_runs set created_at=now()-interval '6 days 23 hours' where id=$1", [turnedLate.runId])
+    const sent = [manual.runId, foreign.runId, unknown, turnedLate.runId]
+    const results = await queue(sent)
+    expect(outcomes(results)).toEqual({
+      [manual.runId]: 'manual_partial', [foreign.runId]: 'not_found', [unknown]: 'not_found', [turnedLate.runId]: 'too_late',
+    })
+    expect(results.map(result => result.replay_run_id)).toEqual([null, null, null, null])
+    expect(await replayCounts(sent)).toEqual({})
+    expect(Object.values(await storedDecisions(sent))).not.toContain('queued')
+    expect(decisionOf(await preview(other.workspace), foreign.runId)).toBe('replay')
+  })
+
+  it('records excluded ids and they leave the preview', async () => {
+    const sent = await seedFailedCommentRun(), excluded = await seedFailedCommentRun()
+    const manual = await seedFailedCommentRun({ completedNodeTypes: ['action_reply_comment'] })
+    // Only replay rows can be excluded: the manual id is acknowledged like every manual row.
+    const results = await queue([sent.runId], [excluded.runId, manual.runId])
+    expect(outcomes(results)).toEqual({ [sent.runId]: 'queued', [excluded.runId]: 'excluded' })
+    expect(await storedDecisions([sent.runId, excluded.runId, manual.runId]))
+      .toEqual({ [sent.runId]: 'queued', [excluded.runId]: 'excluded', [manual.runId]: 'dismissed' })
+    expect(await replayCounts([excluded.runId])).toEqual({})
+    const rows = await preview()
+    expect(rowsFor(rows, sent.runId)).toEqual([])
+    expect(rowsFor(rows, excluded.runId)).toEqual([])
+    expect(rowsFor(rows, manual.runId)).toEqual([expect.objectContaining({ decision: 'manual_partial', acknowledged: true })])
+  })
+
+  it('queues each run once under 20 concurrent clicks', async () => {
+    const runIds = [(await seedFailedCommentRun()).runId, (await seedFailedCommentRun()).runId, (await seedFailedCommentRun()).runId]
+    const clicks = await Promise.all(Array.from({ length: 20 }, () => queue(runIds)))
+    expect(await replayCounts(runIds)).toEqual(Object.fromEntries(runIds.map(runId => [runId, 1])))
+    expect(clicks.flat().filter(result => result.outcome === 'queued').map(result => result.run_id).sort()).toEqual([...runIds].sort())
+  })
+
+  it('rejects an id in both lists', async () => {
+    const run = await seedFailedCommentRun()
+    await expect(queue([run.runId], [run.runId])).rejects.toThrow('run in both lists')
+    expect(await storedDecisions([run.runId])).toEqual({})
+    expect(decisionOf(await preview(), run.runId)).toBe('replay')
+  })
+
+  it('dismiss hides replay rows, keeps manual rows as acknowledged, and new failures bring rows back', async () => {
+    // A workspace of its own, so the count covers only the rows seeded here.
+    const scope = await createWorkspace()
+    const replay = await seedFailedCommentRun({ automationId: scope.automation })
+    const manual = await seedFailedCommentRun({ automationId: scope.automation, completedNodeTypes: ['action_reply_comment'] })
+    expect(await dismiss([replay.runId], scope.workspace)).toBe(2)
+    const dismissed = await preview(scope.workspace)
+    expect(rowsFor(dismissed, replay.runId)).toEqual([])
+    expect(rowsFor(dismissed, manual.runId)).toEqual([expect.objectContaining({ decision: 'manual_partial', acknowledged: true })])
+    const fresh = await seedFailedCommentRun({ automationId: scope.automation })
+    expect(decisionOf(await preview(scope.workspace), fresh.runId)).toBe('replay')
+    // Dismissing again records nothing: the manual row is already acknowledged,
+    // and a replay row is only dismissed when its id is given.
+    expect(await dismiss([], scope.workspace)).toBe(0)
+    const after = await preview(scope.workspace)
+    expect(decisionOf(after, fresh.runId)).toBe('replay')
+    expect(rowsFor(after, replay.runId)).toEqual([])
+  })
+
+  it('mark handled records only manual rows', async () => {
+    const manual = await seedFailedCommentRun({ completedNodeTypes: ['action_reply_comment'] })
+    const replay = await seedFailedCommentRun()
+    expect(await markHandled([manual.runId, replay.runId])).toBe(1)
+    const rows = await preview()
+    expect(rowsFor(rows, manual.runId)).toEqual([])
+    expect(rowsFor(rows, replay.runId)).toEqual([expect.objectContaining({ decision: 'replay', acknowledged: false })])
+    // An acknowledged manual row is marked done over its 'dismissed' decision.
+    const acknowledged = await seedFailedCommentRun({ completedNodeTypes: ['action_send_email'] })
+    await decide(acknowledged.runId, 'dismissed')
+    expect(rowsFor(await preview(), acknowledged.runId)).toEqual([expect.objectContaining({ decision: 'manual_other_action', acknowledged: true })])
+    expect(await markHandled([acknowledged.runId])).toBe(1)
+    expect(rowsFor(await preview(), acknowledged.runId)).toEqual([])
+    expect(await storedDecisions([manual.runId, replay.runId, acknowledged.runId]))
+      .toEqual({ [manual.runId]: 'handled_manually', [acknowledged.runId]: 'handled_manually' })
+  })
+
+  it('outage_replay_already_delivered detects a DM that landed after queueing', async () => {
+    const run = await seedFailedCommentRun()
+    const [queued] = await queue([run.runId])
+    expect(queued).toEqual({ run_id: run.runId, outcome: 'queued', replay_run_id: expect.any(String) })
+    expect(await alreadyDelivered(queued.replay_run_id)).toBe(false)
+    // The person comments again and that run's DM goes out before the replay starts.
+    await db.query(`insert into automation_runs(workspace_id,automation_id,status,trigger_type,trigger_context,dms_sent_count)
+      values($1,$2,'completed','trigger_new_comment',$3,1)`,
+    [workspace, automation, JSON.stringify({ comment_id: `comment-${randomUUID()}`, commenter_id: run.commenterId })])
+    expect(await alreadyDelivered(queued.replay_run_id)).toBe(true)
+    // The original was served too by now, but it is not a replay run.
+    expect(await alreadyDelivered(run.runId)).toBe(false)
+    expect(await alreadyDelivered(randomUUID())).toBe(false)
+    expect(await alreadyDelivered(queued.replay_run_id, randomUUID())).toBe(false)
   })
 })

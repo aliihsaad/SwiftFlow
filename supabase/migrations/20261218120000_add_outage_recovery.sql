@@ -36,13 +36,14 @@ returns boolean language sql immutable security invoker set search_path='' as $$
 $$;
 
 -- True when the commenter already got this automation's DM some other way:
--- another completed run that sent a DM, or the campaign resource delivery.
+-- another run that sent a DM (any status: a run can send, then fail), or the
+-- campaign resource delivery.
 create function public.outage_recovery_person_served(p_workspace_id uuid, p_automation_id uuid, p_commenter_id text, p_exclude_run_id uuid)
 returns boolean language sql stable security invoker set search_path='' as $$
   select exists (
       select 1 from public.automation_runs r
       where r.workspace_id = p_workspace_id and r.automation_id = p_automation_id
-        and r.status = 'completed' and r.dms_sent_count > 0
+        and r.dms_sent_count > 0
         and r.trigger_context->>'commenter_id' = p_commenter_id
         and r.id is distinct from p_exclude_run_id)
     or exists (
@@ -78,10 +79,11 @@ with candidates as (
   where r.workspace_id = p_workspace_id
     and r.status = 'failed'
     and r.created_at > now() - interval '7 days'
-    -- Metadata is read without casts that could raise: an unreadable
-    -- token_issued_at means the account is not healthy, so it gives no rows.
+    -- Metadata is read without casts that could raise, and anything unreadable
+    -- means the account is not healthy, so it gives no rows: reconnect_required
+    -- must be absent, null or false, and token_issued_at must look like a timestamp.
     and s.metadata->>'token_health' = 'valid'
-    and (s.metadata->>'reconnect_required') is distinct from 'true'
+    and coalesce(s.metadata->>'reconnect_required', 'false') = 'false'
     and r.created_at < case when s.metadata->>'token_issued_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}'
                             then (s.metadata->>'token_issued_at')::timestamptz end
     -- Replay runs are never candidates. Originals that were already replayed
@@ -138,17 +140,19 @@ base as (
   from checks k
 ),
 decided as (
-  -- Only the newest replay per person per automation is resent. A non-manual
-  -- row that was already replayed or decided keeps its place in this ranking
-  -- even after its own replay moves it off 'replay' (the replay claims the
-  -- delivery, then completes), so an older comment never moves up behind it.
+  -- A replay row is resent only if nothing newer from the same person on the
+  -- same automation takes part in this ranking. Taking part: replay rows,
+  -- manual_* rows (decided or not), and rows that were already replayed or
+  -- decided. The last keep their place even after their own replay moves them
+  -- off 'replay' (the replay claims the delivery, then completes). So an older
+  -- comment never moves up, and a person whose newest comment is manual is
+  -- listed once, to message by hand.
   select b.*,
     case
       when b.base_decision = 'replay'
        and row_number() over (partition by b.automation_id, b.subject_id,
-                                (b.base_decision = 'replay'
-                                 or (not starts_with(b.base_decision, 'manual_')
-                                     and (b.already_replayed or b.stored_decision is not null)))
+                                (b.base_decision = 'replay' or starts_with(b.base_decision, 'manual_')
+                                 or b.already_replayed or b.stored_decision is not null)
                               order by b.created_at desc, b.id desc) > 1
         then 'older_comment'
       else b.base_decision

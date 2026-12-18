@@ -128,6 +128,20 @@ describe('outage recovery preview', () => {
     } finally {
       await db.query("update social_accounts set metadata=jsonb_set(metadata,'{token_issued_at}',$2::jsonb) where id=$1", [account, JSON.stringify(issued)])
     }
+    // reconnect_required is read the same way: only absent, null or false is healthy.
+    const setReconnect = (value: unknown) => db.query("update social_accounts set metadata=jsonb_set(metadata,'{reconnect_required}',$2::jsonb) where id=$1", [account, JSON.stringify(value)])
+    try {
+      for (const value of [false, null]) {
+        await setReconnect(value)
+        expect(decisionOf(await preview(), run.runId)).toBe('replay')
+      }
+      for (const value of ['yes', 1, 'TRUE']) {
+        await setReconnect(value)
+        expect(await preview()).toEqual([])
+      }
+    } finally {
+      await db.query("update social_accounts set metadata=metadata-'reconnect_required' where id=$1", [account])
+    }
   })
 
   it('ignores failures that were not connection errors', async () => {
@@ -174,6 +188,15 @@ describe('outage recovery preview', () => {
     expect(decisionOf(rows, viaCampaign.runId)).toBe('already_delivered')
   })
 
+  it('a failed run that already sent a DM counts as served', async () => {
+    const run = await seedFailedCommentRun()
+    expect(decisionOf(await preview(), run.runId)).toBe('replay')
+    await db.query(`insert into automation_runs(workspace_id,automation_id,status,trigger_type,trigger_context,dms_sent_count)
+      values($1,$2,'failed','trigger_new_comment',$3,1)`,
+    [workspace, automation, JSON.stringify({ comment_id: `comment-${randomUUID()}`, commenter_id: run.commenterId })])
+    expect(decisionOf(await preview(), run.runId)).toBe('already_delivered')
+  })
+
   it('keeps only the newest comment per person per automation', async () => {
     const commenterId = `commenter-${randomUUID()}`
     const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50) })
@@ -210,6 +233,22 @@ describe('outage recovery preview', () => {
     expect(rows.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
     expect(decisionOf(rows, older.runId)).toBe('older_comment')
     expect(rowsFor(rows, newest.runId)).toEqual([])
+  })
+
+  it('a newer manual_partial comment hides the older replay comment', async () => {
+    const commenterId = `commenter-${randomUUID()}`
+    const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50) })
+    const newer = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(30), completedNodeTypes: ['action_reply_comment'] })
+    const undecided = await preview()
+    expect(undecided.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(decisionOf(undecided, newer.runId)).toBe('manual_partial')
+    expect(decisionOf(undecided, older.runId)).toBe('older_comment')
+    // Still hidden once the manual row is marked done and drops out itself.
+    await decide(newer.runId, 'handled_manually')
+    const handled = await preview()
+    expect(handled.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(rowsFor(handled, newer.runId)).toEqual([])
+    expect(decisionOf(handled, older.runId)).toBe('older_comment')
   })
 
   it('reports too_late after 6 days 22 hours and drops runs older than 7 days', async () => {

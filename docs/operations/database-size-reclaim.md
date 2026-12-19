@@ -25,7 +25,8 @@ They are two different problems:
 - **`net._http_response` — only 360 live rows** covering the last ~6 hours
   (pg_net expires its own rows), but **271 MB of heap with 0 dead tuples**.
   That is bloat: space freed by past deletes that was never returned to the OS.
-  It will not keep growing much, but it will never shrink on its own either.
+  It will never shrink on its own. It also keeps growing (see the 2026-12-19
+  recurrence below), because autovacuum does not process this table.
 
 ### What this is NOT
 
@@ -41,9 +42,25 @@ resolve the warning.
 `purge-cron-run-history`, which trims `cron.job_run_details` to 7 days nightly
 at 03:17 UTC. Apply it with `npx supabase db push --linked`.
 
-That stops future growth. It does not reclaim what is already on disk, because
-`DELETE` marks space reusable rather than returning it — and `VACUUM FULL` is
-not available here: both tables are owned by `supabase_admin`, not `postgres`.
+`supabase/migrations/20261219230000_vacuum_pg_net_response_log.sql` schedules
+`vacuum-pg-net-responses`, which runs a plain `VACUUM` on `net._http_response`
+nightly at 03:41 UTC, so the space pg_net's TTL deletes free is reused instead
+of piling up.
+
+Neither job reclaims what is already on disk, because `DELETE` and plain
+`VACUUM` mark space reusable rather than returning it. As of 2026-12-19
+(Postgres 17) `postgres` holds MAINTAIN on both tables, so `VACUUM FULL`
+works and is the gentler reclaim: it keeps every row. On 2026-09-12 it was not
+available, because both tables are owned by `supabase_admin`.
+
+## Recurrence (2026-12-19)
+
+The database reached **490 MB**: `net._http_response` had grown back to
+**198 MB** holding 360 live rows, and `automation_execution_events` was the
+next largest table at 155 MB. Autovacuum had not run on `_http_response` since
+2026-08-05. A `vacuum full net._http_response;` brought it to 520 kB and the
+database to **293 MB**, with no rows lost. The nightly vacuum above was added
+so it does not happen a third time.
 
 ## One-time reclaim
 
@@ -107,8 +124,20 @@ Expect the total to drop from ~492 MB to well under 50 MB.
 
 ## If it grows back
 
-The nightly purge bounds `cron.job_run_details`. If `net._http_response`
-bloats again over months, re-run the truncate in step 1 — it is safe to repeat.
+The nightly purge bounds `cron.job_run_details`, and the nightly vacuum bounds
+`net._http_response`. If `_http_response` grows anyway, check that the
+`vacuum-pg-net-responses` job exists and succeeds:
+
+```sql
+select j.jobname, d.status, d.return_message, d.end_time
+from cron.job j
+left join lateral (select * from cron.job_run_details r where r.jobid = j.jobid
+                   order by r.end_time desc limit 1) d on true
+where j.jobname = 'vacuum-pg-net-responses';
+```
+
+Then reclaim with `vacuum full net._http_response;` (or the truncate in step 1).
+Both are safe to repeat.
 
 The root driver is the every-minute tick. Reducing that frequency would cut
 both logs proportionally, but it directly increases automation latency for

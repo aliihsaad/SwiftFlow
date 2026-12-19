@@ -37,8 +37,12 @@ returns boolean language sql immutable security invoker set search_path='' as $$
 $$;
 
 -- True when the commenter already got this automation's DM some other way:
--- another run that sent a DM (any status: a run can send, then fail), or the
--- campaign resource delivery.
+-- another run that sent a DM (any status: a run can send, then fail), the
+-- campaign resource delivery, or a private reply on another of their comments
+-- on this automation that went out, may have gone out, or is going out now
+-- (a manual reply marks the comment's delivery without touching the run).
+-- The excluded run's own comment is skipped too, so a replay, which shares its
+-- original's comment, never counts its own claim as the person being served.
 create function public.outage_recovery_person_served(p_workspace_id uuid, p_automation_id uuid, p_commenter_id text, p_exclude_run_id uuid)
 returns boolean language sql stable security invoker set search_path='' as $$
   select exists (
@@ -52,7 +56,20 @@ returns boolean language sql stable security invoker set search_path='' as $$
       join public.automations a on a.id = d.campaign_id and a.workspace_id = d.workspace_id
       where d.workspace_id = p_workspace_id and d.campaign_id = p_automation_id
         and d.social_account_id = a.social_account_id
-        and d.kind = 'resource' and d.subject_id = p_commenter_id and d.status = 'sent');
+        and d.kind = 'resource' and d.subject_id = p_commenter_id and d.status = 'sent')
+    or exists (
+      select 1 from public.automation_runs r
+      join public.automations a on a.id = r.automation_id and a.workspace_id = r.workspace_id
+      join public.instagram_private_reply_deliveries d
+        on d.workspace_id = r.workspace_id and d.social_account_id = a.social_account_id
+       and d.comment_id = r.trigger_context->>'comment_id'
+      where r.workspace_id = p_workspace_id and r.automation_id = p_automation_id
+        and r.trigger_context->>'commenter_id' = p_commenter_id
+        and r.id is distinct from p_exclude_run_id
+        and (r.trigger_context->>'comment_id') is distinct from (
+          select x.trigger_context->>'comment_id' from public.automation_runs x
+          where x.workspace_id = p_workspace_id and x.id = p_exclude_run_id)
+        and d.status in ('sent', 'sending', 'unknown'));
 $$;
 
 -- Generalises the one-off replay used after the 2026-12-14 token outage.

@@ -221,7 +221,8 @@ describe('outage recovery preview', () => {
     await db.query("update instagram_private_reply_deliveries set status='sent' where comment_id=$1", [newest.commentId])
     const replayed = await preview()
     expect(replayed.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
-    expect(decisionOf(replayed, older.runId)).toBe('older_comment')
+    // That sent delivery on another of the person's comments counts them as served.
+    expect(decisionOf(replayed, older.runId)).toBe('already_delivered')
   })
 
   it('an older comment never moves up after the newest one is excluded', async () => {
@@ -490,5 +491,38 @@ describe('outage recovery actions', () => {
     expect(await alreadyDelivered(run.runId)).toBe(false)
     expect(await alreadyDelivered(randomUUID())).toBe(false)
     expect(await alreadyDelivered(queued.replay_run_id, randomUUID())).toBe(false)
+  })
+
+  it('a manual private reply on another outage comment counts as served, in the preview and at send time', async () => {
+    // A manual reply from Posts marks only that comment's delivery, never a run.
+    const manualReply = (commentId: string) => db.query(
+      "update instagram_private_reply_deliveries set status='sent' where workspace_id=$1 and social_account_id=$2 and comment_id=$3",
+      [workspace, account, commentId])
+
+    // Preview: the older comment was answered by hand, so the newer one must not be offered.
+    const commenterId = `commenter-${randomUUID()}`
+    const older = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(50) })
+    const newer = await seedFailedCommentRun({ commenterId, createdAt: hoursAgo(30) })
+    expect(decisionOf(await preview(), newer.runId)).toBe('replay')
+    await manualReply(older.commentId)
+    const rows = await preview()
+    expect(rows.filter(row => row.subject_id === commenterId && row.decision === 'replay')).toEqual([])
+    expect(decisionOf(rows, newer.runId)).toBe('already_delivered')
+    expect(decisionOf(rows, older.runId)).toBe('comment_unavailable')
+    expect(outcomes(await queue([newer.runId]))).toEqual({ [newer.runId]: 'already_delivered' })
+    expect(await replayCounts([newer.runId])).toEqual({})
+
+    // Send time: the newer comment was queued first, then the older one was answered by hand.
+    const otherCommenterId = `commenter-${randomUUID()}`
+    const otherOlder = await seedFailedCommentRun({ commenterId: otherCommenterId, createdAt: hoursAgo(50) })
+    const otherNewer = await seedFailedCommentRun({ commenterId: otherCommenterId, createdAt: hoursAgo(30) })
+    const [queued] = await queue([otherNewer.runId])
+    expect(queued).toEqual({ run_id: otherNewer.runId, outcome: 'queued', replay_run_id: expect.any(String) })
+    // The replay shares its original's comment, so its own claim never makes it skip itself.
+    await db.query("update instagram_private_reply_deliveries set status='sending' where workspace_id=$1 and comment_id=$2",
+      [workspace, otherNewer.commentId])
+    expect(await alreadyDelivered(queued.replay_run_id)).toBe(false)
+    await manualReply(otherOlder.commentId)
+    expect(await alreadyDelivered(queued.replay_run_id)).toBe(true)
   })
 })

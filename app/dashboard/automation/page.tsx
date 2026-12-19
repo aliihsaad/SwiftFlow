@@ -5,6 +5,7 @@ import useSWR from "swr"
 import { AutomationCommandCenter } from "@/components/automation/automation-command-center"
 import { AutomationSetupModal } from "@/components/automation/automation-setup-modal"
 import { AutomationTemplatePicker } from "@/components/automation/automation-template-picker"
+import { ManualFollowupNotice } from "@/components/automation/manual-followup-notice"
 import { AutomationRunsDialog } from "@/components/automation/automation-runs-dialog"
 import { FollowerCampaignSetup } from "@/components/automation/follower-campaign-setup"
 import { WorkflowCanvas } from "@/components/automation/canvas/workflow-canvas"
@@ -203,6 +204,8 @@ export default function AutomationPage() {
 
     return (
         <>
+            <ManualFollowupNotice />
+
             <AutomationCommandCenter
                 automations={data?.automations ?? []}
                 error={error instanceof Error ? error : undefined}

@@ -10,7 +10,7 @@ const compiled = ts.transpileModule(readFileSync('supabase/functions/automation-
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText
 
-async function invoke(options: { lookupError?: string; graphError?: string; alreadyClaimed?: boolean; claimError?: boolean; saveError?: boolean } = {}) {
+async function invoke(options: { lookupError?: string; graphError?: string; alreadyClaimed?: boolean; claimError?: boolean; saveError?: boolean; triggerContext?: Record<string, unknown>; alreadyDelivered?: boolean; replayCheckError?: boolean } = {}) {
   let handler: (request: Request) => Promise<Response> = async () => { throw new Error('Handler not registered') }
   const state: Record<string, unknown> = { status: 'queued', node_results: { preserved: { success: true } }, dms_sent_count: 0 }
   const writes: Array<{ patch: Record<string, unknown>; filters: Record<string, unknown> }> = []
@@ -18,7 +18,11 @@ async function invoke(options: { lookupError?: string; graphError?: string; alre
     if (options.graphError) throw new Error(options.graphError)
     return { processed: 0, dmsSent: 0, errors: 0, nodeResults: {} }
   })
+  const rpc = vi.fn(async (_name: string, _args: Record<string, unknown>) => options.replayCheckError
+    ? { data: null, error: { message: 'check unavailable' } }
+    : { data: options.alreadyDelivered === true, error: null })
   const db = {
+    rpc,
     from(table: string) {
       let patch: Record<string, unknown> | undefined
       let selection = ''
@@ -68,8 +72,8 @@ async function invoke(options: { lookupError?: string; graphError?: string; alre
     if (!(id in dependencies)) throw new Error(`Unexpected import ${id}`)
     return dependencies[id]
   }, Request, Response, console: { error: vi.fn() }, Deno: { env: { get: () => 'test-only' } } })
-  const response = await handler(new Request('http://worker.test', { method: 'POST', body: JSON.stringify({ run_id: 'run', automation_id: 'automation', workspace_id: 'workspace' }) }))
-  return { response, state, writes, graph }
+  const response = await handler(new Request('http://worker.test', { method: 'POST', body: JSON.stringify({ run_id: 'run', automation_id: 'automation', workspace_id: 'workspace', trigger_context: options.triggerContext || {} }) }))
+  return { response, state, writes, graph, rpc }
 }
 
 describe('run worker account lookup and fatal failures', () => {
@@ -114,5 +118,31 @@ describe('run worker account lookup and fatal failures', () => {
     const result = await invoke({ lookupError: 'Original failure', saveError: true })
     expect(result.response.status).toBe(500)
     expect(await result.response.text()).toContain('Original failure')
+  })
+  it('skips a replay run whose person already got the DM', async () => {
+    const result = await invoke({ triggerContext: { replay_of: 'original' }, alreadyDelivered: true })
+    expect(result.response.status).toBe(200)
+    expect(result.graph).not.toHaveBeenCalled()
+    expect(result.rpc).toHaveBeenCalledWith('outage_replay_already_delivered', { p_workspace_id: 'workspace', p_replay_run_id: 'run' })
+    expect(result.state).toMatchObject({ status: 'skipped', error_message: 'already_delivered' })
+    expect(result.state.finished_at).toBeTruthy()
+    expect(result.state.updated_at).toBeTruthy()
+    expect(await result.response.json()).toMatchObject({ success: true, run_id: 'run', status: 'skipped', reason: 'already_delivered' })
+  })
+  it('runs a replay run normally when nothing was delivered', async () => {
+    const result = await invoke({ triggerContext: { replay_of: 'original' }, alreadyDelivered: false })
+    expect(result.graph).toHaveBeenCalledOnce()
+    expect(result.state.status).toBe('completed')
+  })
+  it('fails a replay run closed when the check errors', async () => {
+    const result = await invoke({ triggerContext: { replay_of: 'original' }, replayCheckError: true })
+    expect(result.graph).not.toHaveBeenCalled()
+    expect(result.state.status).toBe('failed')
+    expect(result.response.status).toBe(500)
+  })
+  it('does not run the check for live runs', async () => {
+    const result = await invoke({ alreadyDelivered: true })
+    expect(result.rpc).not.toHaveBeenCalled()
+    expect(result.graph).toHaveBeenCalledOnce()
   })
 })

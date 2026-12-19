@@ -756,8 +756,12 @@ describe("Connected Accounts renewal notice", () => {
     }
   }
 
+  const EXPIRING_SOON_TITLE = "Connection expiring soon — reconnect Instagram"
+  const expiringSoonMessage = (expiresAt: string) =>
+    `The saved Instagram access token expires on ${new Date(expiresAt).toLocaleString()}, and automatic renewal hasn't renewed it. Reconnect Instagram before then so your automations keep replying.`
+
   it("shows nothing when Instagram is not connected", () => {
-    expect(deriveRenewalNotice(false, undefined, "valid")).toBeNull()
+    expect(deriveRenewalNotice(false, undefined, "valid", NOW)).toBeNull()
   })
 
   it("shows the reconnect state for an invalid or revoked token", () => {
@@ -766,7 +770,7 @@ describe("Connected Accounts renewal notice", () => {
       { reconnect_required: true } as const,
       { token_refresh_last_status: "reconnect_required" } as const,
     ]) {
-      const notice = deriveRenewalNotice(true, account(metadata))
+      const notice = deriveRenewalNotice(true, account(metadata), null, NOW)
       expect(notice?.tone).toBe("error")
       expect(notice?.title).toBe("Connection expired — reconnect required")
     }
@@ -777,6 +781,8 @@ describe("Connected Accounts renewal notice", () => {
     const notice = deriveRenewalNotice(
       true,
       account({ token_health: "valid", token_refresh_last_status: "retry_scheduled", token_refresh_next_at: nextAt }),
+      null,
+      NOW,
     )
     expect(notice?.tone).toBe("warning")
     expect(notice?.title).toBe("Automatic renewal will retry")
@@ -787,21 +793,66 @@ describe("Connected Accounts renewal notice", () => {
     const notice = deriveRenewalNotice(
       true,
       account({ token_health: "valid", token_refresh_last_status: "retry_scheduled", token_refresh_next_at: "nope" }),
+      null,
+      NOW,
     )
     expect(notice?.title).toBe("Automatic renewal will retry")
     expect(notice?.message).not.toContain("Invalid Date")
     expect(notice?.message).toContain("keeps retrying with backoff")
   })
 
-  it("explains automatic renewal when expiring soon with no retry scheduled", () => {
-    const notice = deriveRenewalNotice(true, account({ token_health: "expiring_soon" }, future(3)))
-    expect(notice?.tone).toBe("warning")
-    expect(notice?.title).toBe("Connection expiring soon")
-    expect(notice?.message).toContain("No retry is pending")
+  it("asks for a reconnect when the token expires within 7 days", () => {
+    const expiresAt = future(3)
+    const notice = deriveRenewalNotice(true, account({ token_health: "expiring_soon" }, expiresAt), null, NOW)
+    expect(notice).toEqual({ tone: "warning", title: EXPIRING_SOON_TITLE, message: expiringSoonMessage(expiresAt) })
+    expect(notice?.message).not.toContain("No action is needed")
+  })
+
+  it("asks for a reconnect from the expiry date, not a stale token_health of valid", () => {
+    const expiresAt = future(3)
+    const notice = deriveRenewalNotice(true, account({ token_health: "valid" }, expiresAt), null, NOW)
+    expect(notice).toEqual({ tone: "warning", title: EXPIRING_SOON_TITLE, message: expiringSoonMessage(expiresAt) })
+  })
+
+  it("asks for a reconnect instead of a retry when a retry is scheduled but the token expires within 7 days", () => {
+    const expiresAt = future(3)
+    const notice = deriveRenewalNotice(
+      true,
+      account(
+        { token_health: "valid", token_refresh_last_status: "retry_scheduled", token_refresh_next_at: future(1) },
+        expiresAt,
+      ),
+      null,
+      NOW,
+    )
+    expect(notice).toEqual({ tone: "warning", title: EXPIRING_SOON_TITLE, message: expiringSoonMessage(expiresAt) })
+  })
+
+  it("says the token expired when the expiry date has already passed", () => {
+    const expiredAt = past(1)
+    const notice = deriveRenewalNotice(true, account({ token_health: "valid" }, expiredAt), null, NOW)
+    expect(notice).toEqual({
+      tone: "warning",
+      title: EXPIRING_SOON_TITLE,
+      message: `The saved Instagram access token expired on ${new Date(expiredAt).toLocaleString()}. Reconnect Instagram so your automations can reply again.`,
+    })
+  })
+
+  it("never shows the healthy state when the expiry is unknown", () => {
+    for (const tokenExpiresAt of [null, "not-a-date"]) {
+      const notice = deriveRenewalNotice(true, account({ token_health: "valid" }, tokenExpiresAt), null, NOW)
+      expect(notice?.tone).not.toBe("success")
+      expect(notice).toEqual({
+        tone: "warning",
+        title: "Connection expiry unknown — reconnect Instagram",
+        message:
+          "SwiftFlow can't tell when the saved Instagram access token runs out, so it could stop working without warning. Reconnect Instagram to be safe.",
+      })
+    }
   })
 
   it("shows the healthy managed-renewal state for a valid token with no retry", () => {
-    const notice = deriveRenewalNotice(true, account({ token_health: "valid" }))
+    const notice = deriveRenewalNotice(true, account({ token_health: "valid" }), null, NOW)
     expect(notice?.tone).toBe("success")
     expect(notice?.title).toBe("Token renewal is managed automatically")
   })
@@ -812,12 +863,16 @@ describe("Connected Accounts renewal notice", () => {
     const retryWhileHealthy = deriveRenewalNotice(
       true,
       account({ token_health: "valid", token_refresh_last_status: "retry_scheduled", token_refresh_next_at: future(1) }),
+      null,
+      NOW,
     )
     expect(retryWhileHealthy?.tone).toBe("warning")
 
     const reconnectWhileExpiringSoon = deriveRenewalNotice(
       true,
       account({ token_health: "expiring_soon", reconnect_required: true }),
+      null,
+      NOW,
     )
     expect(reconnectWhileExpiringSoon?.tone).toBe("error")
   })
@@ -826,14 +881,21 @@ describe("Connected Accounts renewal notice", () => {
     const notice = deriveRenewalNotice(
       true,
       account({ token_health: "valid", token_refresh_last_status: "deferred_too_new" }),
+      null,
+      NOW,
     )
     expect(notice?.tone).toBe("success")
   })
 
   it("falls back to workspace-level token health when per-account health is absent", () => {
-    expect(deriveRenewalNotice(true, account({}), "invalid")?.tone).toBe("error")
-    expect(deriveRenewalNotice(true, undefined, "expiring_soon")?.title).toBe("Connection expiring soon")
-    expect(deriveRenewalNotice(true, undefined, null)).toBeNull()
+    expect(deriveRenewalNotice(true, account({}), "invalid", NOW)?.tone).toBe("error")
+    expect(deriveRenewalNotice(true, undefined, "expiring_soon", NOW)).toEqual({
+      tone: "warning",
+      title: EXPIRING_SOON_TITLE,
+      message:
+        "The saved Instagram access token expires within 7 days, and automatic renewal hasn't renewed it. Reconnect Instagram before then so your automations keep replying.",
+    })
+    expect(deriveRenewalNotice(true, undefined, null, NOW)).toBeNull()
   })
 })
 

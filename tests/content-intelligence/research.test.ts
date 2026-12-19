@@ -1,7 +1,20 @@
-import { describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { assessResearchSourceQuality, buildTrendReport, researchContentTopic } from "@/lib/content-intelligence/research"
 
+// Source quality depends on how old a source is, so pin "now" near the
+// fixtures' publish dates. Without this the tests fail once the fixtures age.
+const FIXED_NOW = new Date("2026-05-20T00:00:00.000Z")
+
 describe("content intelligence research", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(FIXED_NOW)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it("scores primary recent sources higher than low-quality social-only sources", () => {
     const primary = assessResearchSourceQuality({
       url: "https://business.instagram.com/",

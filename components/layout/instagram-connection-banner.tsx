@@ -13,9 +13,9 @@ function describe(warning: Warnings[number]): string {
   if (warning.reason === "reconnect_required") return `${name} needs to be reconnected.`
   if (warning.reason === "expiry_unknown") return `${name} has an unknown connection expiry.`
   const parsed = warning.expiresAt ? new Date(warning.expiresAt) : null
-  return parsed && !Number.isNaN(parsed.getTime())
-    ? `${name} connection expires on ${parsed.toISOString().slice(0, 10)}.`
-    : `${name} connection expires soon.`
+  if (!parsed || Number.isNaN(parsed.getTime())) return `${name} connection expires soon.`
+  const date = parsed.toISOString().slice(0, 10)
+  return parsed.getTime() <= Date.now() ? `${name} connection expired on ${date}.` : `${name} connection expires on ${date}.`
 }
 
 export function InstagramConnectionBanner({ warnings }: { warnings: Warnings }) {

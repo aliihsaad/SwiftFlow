@@ -25,7 +25,15 @@ export async function loadWorkspaceOwnerEmails(supabase: any, workspaceId: strin
     for (const member of members || []) {
       if (!member?.user_id) continue
       try {
-        const { data } = await supabase.auth.admin.getUserById(member.user_id)
+        const { data, error: lookupError } = await supabase.auth.admin.getUserById(member.user_id)
+        if (lookupError) {
+          // Ids only: the error could echo the owner's details.
+          console.warn("[CONNECTION_ALERT] Owner lookup failed", redactSensitiveLogValue({
+            workspace_id: workspaceId,
+            user_id: member.user_id,
+          }))
+          continue
+        }
         const email = data?.user?.email
         if (typeof email === "string" && email.trim()) emails.add(email.trim())
       } catch (error) {
@@ -50,6 +58,7 @@ function buildCopy(
   reason: ConnectionWarningReason,
   accountLabel: string,
   expiresAt: string | null | undefined,
+  now: Date,
 ): { subject: string; text: string } {
   const action = "Open SwiftFlow → Settings → Instagram to reconnect."
   if (reason === "reconnect_required") {
@@ -65,7 +74,14 @@ function buildCopy(
     }
   }
   const parsed = expiresAt ? new Date(expiresAt) : null
-  const when = parsed && !Number.isNaN(parsed.getTime()) ? ` on ${parsed.toISOString().slice(0, 10)}` : " soon"
+  const known = parsed && !Number.isNaN(parsed.getTime()) ? parsed : null
+  if (known && known.getTime() <= now.getTime()) {
+    return {
+      subject: `Your Instagram connection has expired: ${accountLabel}`,
+      text: `Your Instagram connection for ${accountLabel} expired on ${known.toISOString().slice(0, 10)}. ${action}`,
+    }
+  }
+  const when = known ? ` on ${known.toISOString().slice(0, 10)}` : " soon"
   return {
     subject: `Your Instagram connection expires soon: ${accountLabel}`,
     text: `The connection to your Instagram account ${accountLabel} expires${when}. Once it does, your automations will stop replying.\n\nReconnect before then. ${action}`,
@@ -77,13 +93,14 @@ export async function sendConnectionAlertEmail(
   account: { id: string; workspace_id: string; account_name?: string | null; token_expires_at?: string | null },
   reason: ConnectionWarningReason,
   metadata: Record<string, unknown>,
+  now: Date = new Date(),
 ): Promise<boolean> {
   try {
     const recipients = await loadWorkspaceOwnerEmails(supabase, account.workspace_id)
     if (recipients.length === 0) return false
 
     const accountLabel = account.account_name ? `@${String(account.account_name).replace(/^@/, "")}` : "your Instagram account"
-    const { subject, text } = buildCopy(reason, accountLabel, account.token_expires_at)
+    const { subject, text } = buildCopy(reason, accountLabel, account.token_expires_at, now)
 
     await sendResendEmail({ to: recipients, subject, text, html: textToSimpleHtml(text) })
 

@@ -19,8 +19,10 @@ import { useToast } from "@/components/ui/use-toast"
 import { useWorkspacePermission } from "@/components/workspace/workspace-role-provider"
 import {
   fetchOutageRecovery,
+  OUTAGE_RECOVERY_GENERIC_ERROR,
   OUTAGE_RECOVERY_KEY,
   OutageRecoveryDialog,
+  postRecovery,
 } from "@/components/automation/outage-recovery-dialog"
 import { outageBannerText, type OutageRecoverySummary } from "@/lib/outage-recovery"
 
@@ -42,27 +44,13 @@ export function OutageRecoveryBanner() {
   const dismiss = async () => {
     setDismissing(true)
     try {
-      const res = await fetch(OUTAGE_RECOVERY_KEY, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "dismiss",
-          runIds: summary.resend.map((r) => r.run_id),
-        }),
-      })
-      const body = await res.json().catch(() => ({}))
-      if (!res.ok)
-        throw new Error(
-          typeof body?.error === "string" && body.error
-            ? body.error
-            : "Could not complete the request. Please try again.",
-        )
+      await postRecovery({ action: "dismiss", runIds: summary.resend.map((r) => r.run_id) })
       setConfirmOpen(false)
       await mutate(OUTAGE_RECOVERY_KEY)
     } catch (error) {
       toast({
         title: "Something went wrong",
-        description: error instanceof Error ? error.message : "Could not complete the request. Please try again.",
+        description: error instanceof Error ? error.message : OUTAGE_RECOVERY_GENERIC_ERROR,
         variant: "destructive",
       })
     } finally {

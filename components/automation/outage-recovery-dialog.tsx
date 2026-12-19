@@ -24,16 +24,20 @@ export async function fetchOutageRecovery(url: string): Promise<{ summary: Outag
   return data
 }
 
-const GENERIC_ERROR = "Could not complete the request. Please try again."
+export const OUTAGE_RECOVERY_GENERIC_ERROR = "Could not complete the request. Please try again."
 
-async function postRecovery(body: Record<string, unknown>): Promise<void> {
+/** POSTs an action and returns the parsed body: `{ success, queued, results }` for resend. */
+export async function postRecovery(body: Record<string, unknown>): Promise<Record<string, unknown>> {
   const res = await fetch(OUTAGE_RECOVERY_KEY, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   })
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error(typeof data?.error === "string" && data.error ? data.error : GENERIC_ERROR)
+  if (!res.ok) {
+    throw new Error(typeof data?.error === "string" && data.error ? data.error : OUTAGE_RECOVERY_GENERIC_ERROR)
+  }
+  return data && typeof data === "object" ? data : {}
 }
 
 function reasonLabel(decision: OutageRecoveryDecision): string {
@@ -47,7 +51,10 @@ function formatTime(iso: string): string {
 }
 
 function personName(row: OutageRecoveryRow): string {
-  return row.username ? `@${row.username}` : "Unknown user"
+  if (!row.username) return "Unknown user"
+  // Follower-gate rows fall back to the numeric Instagram id, which is not a handle.
+  if (row.username === row.subject_id) return `Instagram user ${row.subject_id}`
+  return `@${row.username}`
 }
 
 interface OutageRecoveryDialogProps {
@@ -118,16 +125,16 @@ function OutageRecoveryDialogBody({
     })
   }
 
-  const run = async (body: Record<string, unknown>, onSuccess: () => void) => {
+  const run = async (body: Record<string, unknown>, onSuccess: (result: Record<string, unknown>) => void) => {
     setBusy(true)
     try {
-      await postRecovery(body)
-      onSuccess()
+      const result = await postRecovery(body)
+      onSuccess(result)
       onChanged()
     } catch (error) {
       toast({
         title: "Something went wrong",
-        description: error instanceof Error ? error.message : GENERIC_ERROR,
+        description: error instanceof Error ? error.message : OUTAGE_RECOVERY_GENERIC_ERROR,
         variant: "destructive",
       })
     } finally {
@@ -136,8 +143,25 @@ function OutageRecoveryDialogBody({
   }
 
   const resend = () =>
-    run({ action: "resend", sendRunIds: tickedIds, excludedRunIds: untickedIds }, () => {
-      toast({ title: "Queued. They'll go out over the next few minutes." })
+    run({ action: "resend", sendRunIds: tickedIds, excludedRunIds: untickedIds }, (result) => {
+      // Only what the server says it queued counts; anything unreadable counts as nothing.
+      const queued =
+        typeof result.queued === "number" && Number.isInteger(result.queued)
+          ? Math.min(Math.max(result.queued, 0), tickedCount)
+          : 0
+      if (queued === 0) {
+        // Stay open: onChanged refetches the list so it shows what is resendable now.
+        toast({ title: "Nothing was sent. The list changed since you opened it. Please check it again." })
+        return
+      }
+      if (queued < tickedCount) {
+        toast({
+          title: "Queued. They'll go out over the next few minutes.",
+          description: `${tickedCount - queued} of the people you picked couldn't be resent.`,
+        })
+      } else {
+        toast({ title: "Queued. They'll go out over the next few minutes." })
+      }
       onOpenChange(false)
     })
 
@@ -223,6 +247,7 @@ function OutageRecoveryDialogBody({
                     size="sm"
                     variant="outline"
                     disabled={busy}
+                    aria-label={`Mark ${personName(row)} done`}
                     onClick={() => void markHandled([row.run_id])}
                   >
                     Done

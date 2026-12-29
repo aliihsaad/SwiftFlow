@@ -64,9 +64,9 @@ delays scheduling. They are not point-in-time recovery.
 Download a successful artifact, verify its `.sha256` file, then decrypt locally:
 
 ```sh
-node scripts/managed-backup/crypto.mjs decrypt swiftflow-YYYY-MM-DD.sfb backup.tar.gz /safe/location/recovery-private.pem
+node scripts/managed-backup/crypto.mjs decrypt swiftflow-YYYY-MM-DD.sfb backup.tar.xz /safe/location/recovery-private.pem
 mkdir restored-backup
-tar -xzf backup.tar.gz -C restored-backup
+tar -xf backup.tar.xz -C restored-backup
 node scripts/managed-backup/verify.mjs restored-backup
 ```
 

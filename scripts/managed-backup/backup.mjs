@@ -146,8 +146,10 @@ try {
   }
   await inventory(payload)
   await writeFile(join(payload, 'manifest.json'), JSON.stringify({ version: 1, project, startedAt, finishedAt: new Date().toISOString(), objectCount, files, excluded: ['cron execution/configuration data', 'pg_net queue/response data', 'platform-managed internal schemas'], restoreSafety: 'Keep ALL campaigns paused and cron/webhooks disconnected until post-backup deliveries are reconciled. See the restore runbook.' }, null, 2))
-  const archive = join(work, 'backup.tar.gz')
-  await run('tar', ['-czf', archive, '-C', payload, '.'])
+  // Run history is highly repetitive JSON spread across a large dump. xz's 64 MiB
+  // window finds those repeats; gzip's 32 KiB window outgrew the archive cap.
+  const archive = join(work, 'backup.tar.xz')
+  await run('tar', ['-cJf', archive, '-C', payload, '.'], 300_000, { ...process.env, XZ_OPT: '-9' })
   const encrypted = encryptBackup(await readFile(archive), process.env.BACKUP_PUBLIC_KEY)
   const name = `swiftflow-${startedAt.slice(0, 10)}.sfb`
   await writeFile(join(output, name), encrypted, { flag: 'wx', mode: 0o600 })
